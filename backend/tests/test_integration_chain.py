@@ -98,11 +98,28 @@ class _QuietHandler(BaseHTTPRequestHandler):
 
 
 class FakeHistoryHandler(_QuietHandler):
-    """Faux Spark History Server : sert les fixtures de l'API REST."""
+    """Faux Spark History Server : sert les fixtures de l'API REST.
+
+    Reproduit le comportement réel de l'API Spark pour les event logs :
+    une tentative qui porte un `attemptId` n'est téléchargeable que via
+    `/applications/{appId}/{attemptId}/logs` ; une tentative SANS
+    `attemptId` (applications Spark en mode local) n'est téléchargeable
+    que via `/applications/{appId}/logs` — tout segment de tentative
+    fictif reçoit un 404, comme le vrai History Server.
+    """
+
+    APPLICATIONS_FIXTURE = "applications.json"
+
+    def _applications(self) -> list[dict]:
+        return json.loads((FIXTURES / self.APPLICATIONS_FIXTURE).read_text(encoding="utf-8"))
+
+    def _not_found(self) -> None:
+        self.send_response(404)
+        self.end_headers()
 
     def do_GET(self):  # noqa: N802 (API http.server)
         if self.path == "/api/v1/applications":
-            body = (FIXTURES / "applications.json").read_bytes()
+            body = (FIXTURES / self.APPLICATIONS_FIXTURE).read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -110,8 +127,24 @@ class FakeHistoryHandler(_QuietHandler):
             self.wfile.write(body)
             return
         if self.path.startswith("/api/v1/applications/") and self.path.endswith("/logs"):
-            app_id = self.path.split("/")[4]
-            fixture = "eventlog_oom.jsonl" if app_id.endswith("002") else "eventlog_clean.jsonl"
+            parts = self.path.strip("/").split("/")
+            # ["api", "v1", "applications", app_id, (attempt_id)?, "logs"]
+            app_id = parts[3]
+            attempt_segment = parts[4] if len(parts) == 6 else None
+            application = next((a for a in self._applications() if a.get("id") == app_id), None)
+            attempt = None
+            if application is not None:
+                completed = [a for a in application.get("attempts", []) if a.get("completed")]
+                attempt = completed[-1] if completed else None
+            if attempt is None:
+                self._not_found()
+                return
+            expected_segment = attempt.get("attemptId")
+            expected_segment = str(expected_segment) if expected_segment is not None else None
+            if attempt_segment != expected_segment:
+                self._not_found()
+                return
+            fixture = "eventlog_oom.jsonl" if "oom" in application.get("name", "") else "eventlog_clean.jsonl"
             body = _zip_of(fixture)
             self.send_response(200)
             self.send_header("Content-Type", "application/zip")
@@ -119,8 +152,13 @@ class FakeHistoryHandler(_QuietHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        self.send_response(404)
-        self.end_headers()
+        self._not_found()
+
+
+class FakeHistoryHandlerSansAttemptId(FakeHistoryHandler):
+    """Variante « mode local » : la tentative terminée n'a pas d'attemptId."""
+
+    APPLICATIONS_FIXTURE = "applications_sans_attempt_id.json"
 
 
 class FakeMistralHandler(_QuietHandler):
@@ -254,6 +292,46 @@ def test_chaine_complete_history_workflow_fiches_rapport_api(chain_client):
     assert openapi.status_code == 200
     assert "/api/logs" in openapi.json()["paths"]
     assert "/api/reports" in openapi.json()["paths"]
+
+
+def test_chaine_application_locale_sans_attempt_id(tmp_path):
+    """Application Spark en mode local : tentative SANS attemptId.
+
+    Le vrai History Server ne connaît l'event log que sous
+    `/applications/{appId}/logs` (sans segment de tentative) ; un
+    segment fictif (« 1 ») reçoit un 404. Le backend doit donc
+    télécharger sans segment et produire la fiche normalement.
+    """
+    history_server, history_url = _serve(FakeHistoryHandlerSansAttemptId)
+    mistral_server, mistral_url = _serve(FakeMistralHandler)
+    try:
+        settings = Settings(
+            history_api_url=history_url,
+            history_base_url="http://localhost:18080",
+            reports_dir=tmp_path / "reports",
+            db_path=tmp_path / "chain.db",
+        )
+        history = HistoryClient(history_url, "http://localhost:18080")
+        workflow = MistralWorkflowClient(mistral_url + "/v1", "cle-de-test-integration", poll_interval_s=0.05)
+        app = create_app(settings=settings, history=history, workflow=workflow)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.post("/api/analyze")
+            assert response.status_code == 200
+            body = response.json()
+            assert body["analyzed"] == 1
+            assert body["skipped"] == []
+            fiche = body["fiches"][0]
+            assert fiche["app_id"] == "local-1766740600004"
+            assert fiche["status"] == "error"
+            assert "OutOfMemoryError" in fiche["error"]
+            # Pas de segment de tentative fictif dans le lien History.
+            assert fiche["history_url"] == "http://localhost:18080/history/local-1766740600004"
+            stored = client.get("/api/logs/local-1766740600004")
+            assert stored.status_code == 200
+            assert stored.json()["history_url"] == fiche["history_url"]
+    finally:
+        history_server.shutdown()
+        mistral_server.shutdown()
 
 
 def test_chaine_history_injoignable_erreur_explicite(servers, tmp_path):

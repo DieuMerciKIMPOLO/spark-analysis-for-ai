@@ -87,7 +87,10 @@ def create_app(
                 skipped.append(str(application.get("id", "?")))
                 continue
             app_id = str(application["id"])
-            attempt_id = attempt.get("attemptId", 1)
+            # Pas de valeur par défaut fictive : une tentative de mode
+            # local n'a pas d'attemptId, et le History Server répond
+            # 404 à tout segment de tentative inventé.
+            attempt_id = attempt.get("attemptId")
             name = str(application.get("name", app_id))
             try:
                 event_log = history.download_event_log(app_id, attempt_id)

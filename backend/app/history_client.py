@@ -4,7 +4,10 @@ Endpoints utilisés (API Spark standard, préfixe `/api/v1`) :
 
 - `GET /applications` : liste des applications et de leurs tentatives ;
 - `GET /applications/{appId}/{attemptId}/logs` : téléchargement de
-  l'event log de la tentative (archive zip ou texte brut).
+  l'event log de la tentative (archive zip ou texte brut) ;
+- `GET /applications/{appId}/logs` : même téléchargement pour les
+  applications en mode local, dont les tentatives n'ont PAS
+  d'`attemptId` — tout segment de tentative fictif y reçoit un 404.
 
 Aucune donnée n'est inventée : si le History Server est injoignable ou
 répond une erreur, `HistoryError` est levée et le backend la remonte
@@ -45,19 +48,28 @@ class HistoryClient:
             return f"{self.base_url}/history/{app_id}"
         return f"{self.base_url}/history/{app_id}/{attempt_id}"
 
-    def download_event_log(self, app_id: str, attempt_id: str | int) -> str:
+    def download_event_log(self, app_id: str, attempt_id: str | int | None = None) -> str:
         """Télécharge l'event log d'une tentative et le retourne en texte.
+
+        Si `attempt_id` est None (application en mode local, tentative
+        sans `attemptId`), l'URL ne porte aucun segment de tentative :
+        le History Server répond 404 à tout segment fictif.
 
         L'API retourne une archive zip contenant l'event log (texte JSON
         ligne par ligne) ; si la réponse n'est pas un zip, elle est lue
         comme du texte brut.
         """
-        url = f"{self.api_url}/api/v1/applications/{app_id}/{attempt_id}/logs"
+        if attempt_id is None:
+            url = f"{self.api_url}/api/v1/applications/{app_id}/logs"
+            label = app_id
+        else:
+            url = f"{self.api_url}/api/v1/applications/{app_id}/{attempt_id}/logs"
+            label = f"{app_id}/{attempt_id}"
         try:
             response = self._client.get(url)
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise HistoryError(f"Téléchargement de l'event log {app_id}/{attempt_id} impossible : {exc}") from exc
+            raise HistoryError(f"Téléchargement de l'event log {label} impossible : {exc}") from exc
         content = response.content
         if content[:2] == b"PK":
             with zipfile.ZipFile(io.BytesIO(content)) as archive:

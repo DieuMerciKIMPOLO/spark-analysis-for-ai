@@ -49,6 +49,30 @@ def test_download_event_log_dezippe():
     assert "OutOfMemoryError" in text
 
 
+def test_download_event_log_sans_attempt_id():
+    """Mode local Spark : pas d'attemptId → URL /logs sans segment.
+
+    Le faux serveur reproduit le vrai History Server : tout segment de
+    tentative fictif reçoit un 404.
+    """
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path == "/api/v1/applications/local-999/logs":
+            return httpx.Response(200, content=_event_log_zip())
+        return httpx.Response(404)
+
+    client = HistoryClient(
+        "http://history.test:18080",
+        "http://localhost:18080",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    text = client.download_event_log("local-999", None)
+    assert "OutOfMemoryError" in text
+    assert seen_paths == ["/api/v1/applications/local-999/logs"]
+
+
 def test_latest_completed_attempt_ignore_les_en_cours():
     apps = json.loads((FIXTURES / "applications.json").read_text(encoding="utf-8"))
     assert latest_completed_attempt(apps[0])["attemptId"] == "1"
