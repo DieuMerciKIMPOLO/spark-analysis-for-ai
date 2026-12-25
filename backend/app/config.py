@@ -33,7 +33,11 @@ def load_settings() -> Settings:
         history_base_url=os.environ.get("HISTORY_BASE_URL", "http://localhost:18080").rstrip("/"),
         history_api_url=os.environ.get("HISTORY_API_URL", os.environ.get("HISTORY_BASE_URL", "http://localhost:18080")).rstrip("/"),
         mistral_api_base=os.environ.get("MISTRAL_API_BASE", "https://api.mistral.ai/v1").rstrip("/"),
-        mistral_api_key=os.environ.get("MISTRAL_API_KEY", ""),
+        # Même ordre que le worker hébergé : SPARK_MISTRAL_API_KEY en
+        # priorité (nom imposé par le déploiement géré Mistral, où
+        # MISTRAL_API_KEY est réservé), MISTRAL_API_KEY en repli.
+        mistral_api_key=os.environ.get("SPARK_MISTRAL_API_KEY", "").strip()
+        or os.environ.get("MISTRAL_API_KEY", ""),
         mistral_workflow_name=os.environ.get("MISTRAL_WORKFLOW_NAME", "spark-log-analysis"),
         workflow_timeout_s=int(os.environ.get("WORKFLOW_TIMEOUT_S", "600")),
         reports_dir=Path(os.environ.get("REPORTS_DIR", "reports")),

@@ -52,6 +52,7 @@ services:
       HISTORY_API_URL: http://spark-history:18080
       HISTORY_BASE_URL: ${HISTORY_BASE_URL:-http://localhost:18080}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      SPARK_MISTRAL_API_KEY: ${SPARK_MISTRAL_API_KEY:-}
       REPORTS_DIR: /data/reports
       DB_PATH: /data/spark-analysis.db
     volumes:
