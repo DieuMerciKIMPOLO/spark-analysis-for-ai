@@ -1,0 +1,306 @@
+"""Tests d'intégration — chaîne complète, de bout en bout.
+
+Chaîne exercée, avec de vrais appels HTTP sur 127.0.0.1 :
+
+    faux Spark History Server (fixtures HTTP)
+        → backend : HistoryClient récupère applications + event logs
+        → extraction des extraits (eventlog)
+        → backend : MistralWorkflowClient démarre l'exécution
+        → fausse API Mistral Workflows : exécute la VRAIE logique du
+          workflow (build_messages + parse_classification de
+          workflows/classification.py) ; seul le transport chat est
+          simulé (STUB DE TEST ci-dessous, réponses JSON prédéfinies
+          selon la signature présente dans l'extrait)
+        → fiches stockées (SQLite)
+        → rapport journalier généré (fichiers .md/.html + index)
+        → endpoints /api/logs et /api/reports vérifiés
+
+Le stub de transport ne décide rien à la place du parsing : si
+l'extraction ne transmet pas la signature d'erreur, la fiche ressort
+"ok" et le test échoue — la sensibilité de la chaîne est donc réelle.
+L'appel au vrai modèle Mistral est validé séparément (voir le README,
+section « Validation ») : il ne peut pas tourner en CI sans secret.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import threading
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "workflows"))
+
+from workflows.classification import build_messages, parse_classification  # noqa: E402
+
+from app.config import Settings  # noqa: E402
+from app.history_client import HistoryClient  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.workflow_client import MistralWorkflowClient  # noqa: E402
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+pytestmark = pytest.mark.integration
+
+
+# ---------------------------------------------------------------------------
+# STUB DE TEST — transport chat Mistral simulé.
+# Retourne une réponse JSON prédéfinie selon la signature trouvée dans
+# le prompt. N'existe que dans les tests ; le produit n'a aucun moteur
+# local (voir workflows/workflows/classification.py).
+# ---------------------------------------------------------------------------
+def simulated_chat(messages: list[dict]) -> str:
+    user_content = messages[-1]["content"]
+    if "OutOfMemoryError" in user_content:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "java.lang.OutOfMemoryError: Java heap space",
+                "solution": "Augmenter spark.driver.memory et spark.executor.memory, éviter collect() sur un gros volume.",
+            }
+        )
+    if "Path does not exist" in user_content:
+        return json.dumps(
+            {
+                "status": "error",
+                "error": "AnalysisException: Path does not exist",
+                "solution": "Vérifier le chemin d'entrée et produire le fichier avant le job.",
+            }
+        )
+    return json.dumps({"status": "ok"})
+
+
+def _zip_of(fixture_name: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("eventlog", (FIXTURES / fixture_name).read_text(encoding="utf-8"))
+    return buffer.getvalue()
+
+
+class _QuietHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # silence
+        pass
+
+    def _send_json(self, payload: dict, status: int = 200) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class FakeHistoryHandler(_QuietHandler):
+    """Faux Spark History Server : sert les fixtures de l'API REST."""
+
+    def do_GET(self):  # noqa: N802 (API http.server)
+        if self.path == "/api/v1/applications":
+            body = (FIXTURES / "applications.json").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path.startswith("/api/v1/applications/") and self.path.endswith("/logs"):
+            app_id = self.path.split("/")[4]
+            fixture = "eventlog_oom.jsonl" if app_id.endswith("002") else "eventlog_clean.jsonl"
+            body = _zip_of(fixture)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+
+class FakeMistralHandler(_QuietHandler):
+    """Fausse API Mistral Workflows : exécute la vraie logique du workflow.
+
+    Le handler rejoue ce que fait l'activité `classify_log` du workflow
+    (prompt → modèle → parsing), avec le transport chat remplacé par le
+    stub de test ci-dessus.
+    """
+
+    executions: dict[str, dict] = {}
+
+    def do_POST(self):  # noqa: N802
+        if self.path == "/v1/workflows/spark-log-analysis/execute":
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            fiches = []
+            # Contrat réel de l'API : entrée enveloppée sous "input".
+            for log in payload["input"]["logs"]:
+                raw = simulated_chat(build_messages(log["log_text"], log["name"]))
+                result = parse_classification(raw)
+                fiches.append(
+                    {
+                        "app_id": log["app_id"],
+                        "name": log["name"],
+                        "history_url": log["history_url"],
+                        "status": result["status"],
+                        "error": result["error"],
+                        "solution": result["solution"],
+                    }
+                )
+            execution_id = "exec-integration-1"
+            FakeMistralHandler.executions[execution_id] = {
+                "status": "COMPLETED",
+                "result": {"fiches": fiches},
+            }
+            self._send_json({"id": execution_id})
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_GET(self):  # noqa: N802
+        prefix = "/v1/workflows/executions/"
+        if self.path.startswith(prefix):
+            execution_id = self.path[len(prefix):]
+            execution = FakeMistralHandler.executions.get(execution_id)
+            if execution is not None:
+                self._send_json(execution)
+                return
+        self.send_response(404)
+        self.end_headers()
+
+
+def _serve(handler) -> tuple[ThreadingHTTPServer, str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+@pytest.fixture()
+def servers():
+    history_server, history_url = _serve(FakeHistoryHandler)
+    mistral_server, mistral_url = _serve(FakeMistralHandler)
+    yield history_url, mistral_url
+    history_server.shutdown()
+    mistral_server.shutdown()
+
+
+@pytest.fixture()
+def chain_client(servers, tmp_path):
+    history_url, mistral_url = servers
+    settings = Settings(
+        history_api_url=history_url,
+        history_base_url="http://localhost:18080",
+        reports_dir=tmp_path / "reports",
+        db_path=tmp_path / "chain.db",
+    )
+    history = HistoryClient(history_url, "http://localhost:18080")
+    workflow = MistralWorkflowClient(mistral_url + "/v1", "cle-de-test-integration", poll_interval_s=0.05)
+    app = create_app(settings=settings, history=history, workflow=workflow)
+    with TestClient(app) as client:
+        yield client, tmp_path
+
+
+def test_chaine_complete_history_workflow_fiches_rapport_api(chain_client):
+    client, tmp_path = chain_client
+
+    # 1. Déclenchement : History → backend → workflow → fiches.
+    response = client.post("/api/analyze")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["analyzed"] == 2
+    assert body["skipped"] == ["local-1766740500003"]  # application encore en cours
+    fiches = {f["app_id"]: f for f in body["fiches"]}
+    nominal = fiches["local-1766740200001"]
+    oom = fiches["local-1766740320002"]
+    assert nominal["status"] == "ok"
+    assert nominal["history_url"] == "http://localhost:18080/history/local-1766740200001/1"
+    assert oom["status"] == "error"
+    assert "OutOfMemoryError" in oom["error"]
+    assert "spark.driver.memory" in oom["solution"]
+
+    # 2. Fiches stockées et exposées par l'API.
+    assert len(client.get("/api/logs").json()) == 2
+    errors = client.get("/api/logs", params={"status": "error"}).json()
+    assert [f["app_id"] for f in errors] == ["local-1766740320002"]
+    oks = client.get("/api/logs", params={"status": "ok"}).json()
+    assert [f["app_id"] for f in oks] == ["local-1766740200001"]
+    fiche = client.get("/api/logs/local-1766740320002").json()
+    assert fiche["status"] == "error"
+
+    # 3. Rapport journalier : métadonnées, contenu, fichiers, service statique.
+    reports = client.get("/api/reports").json()
+    assert len(reports) == 1
+    report_date = reports[0]["date"]
+    assert reports[0]["error_count"] == 1
+    report = client.get(f"/api/reports/{report_date}").json()
+    assert "OutOfMemoryError" in report["markdown"]
+    assert "http://localhost:18080/history/local-1766740320002/1" in report["markdown"]
+    reports_dir = tmp_path / "reports"
+    assert (reports_dir / f"{report_date}.md").is_file()
+    assert (reports_dir / f"{report_date}.html").is_file()
+    assert (reports_dir / "index.html").is_file()
+    served = client.get(f"/reports/{report_date}.html")
+    assert served.status_code == 200
+    assert "OutOfMemoryError" in served.text
+
+    # 4. OpenAPI publié (terrain pour la consultation type Mistral Vibe).
+    openapi = client.get("/openapi.json")
+    assert openapi.status_code == 200
+    assert "/api/logs" in openapi.json()["paths"]
+    assert "/api/reports" in openapi.json()["paths"]
+
+
+def test_chaine_history_injoignable_erreur_explicite(servers, tmp_path):
+    history_url, mistral_url = servers
+    settings = Settings(
+        history_api_url="http://127.0.0.1:1",  # port fermé : History injoignable
+        history_base_url="http://localhost:18080",
+        reports_dir=tmp_path / "reports",
+        db_path=tmp_path / "chain.db",
+    )
+    workflow = MistralWorkflowClient(mistral_url + "/v1", "cle-de-test-integration", poll_interval_s=0.05)
+    app = create_app(settings=settings, history=HistoryClient("http://127.0.0.1:1", "http://localhost:18080"), workflow=workflow)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/api/analyze")
+    assert response.status_code == 502
+    assert "History" in response.json()["detail"]
+
+
+def test_chaine_workflow_en_echec_erreur_explicite(servers, tmp_path):
+    history_url, _ = servers
+
+    class FailingMistralHandler(FakeMistralHandler):
+        def do_POST(self):  # noqa: N802
+            if self.path.endswith("/execute"):
+                self._send_json({"id": "exec-ko"})
+                return
+            super().do_POST()
+
+        def do_GET(self):  # noqa: N802
+            if self.path.startswith("/v1/workflows/executions/"):
+                self._send_json({"status": "FAILED"})
+                return
+            super().do_GET()
+
+    failing_server, failing_url = _serve(FailingMistralHandler)
+    try:
+        settings = Settings(
+            history_api_url=history_url,
+            history_base_url="http://localhost:18080",
+            reports_dir=tmp_path / "reports",
+            db_path=tmp_path / "chain.db",
+        )
+        workflow = MistralWorkflowClient(failing_url + "/v1", "cle-de-test-integration", poll_interval_s=0.05)
+        app = create_app(settings=settings, history=HistoryClient(history_url, "http://localhost:18080"), workflow=workflow)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.post("/api/analyze")
+        assert response.status_code == 502
+        assert "échec" in response.json()["detail"]
+    finally:
+        failing_server.shutdown()

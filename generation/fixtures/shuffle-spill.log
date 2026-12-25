@@ -1,0 +1,8 @@
+26/12/25 09:14:01 INFO SparkContext: Running Spark version 3.5.0
+26/12/25 09:14:03 INFO SparkContext: Submitted application: spark-analysis-shuffle-spill
+26/12/25 09:14:19 INFO ShuffleBlockFetcherIterator: Getting 0 non-empty blocks including 0 local blocks and 0 remote blocks
+26/12/25 09:14:24 INFO ExternalSorter: Spilling map output to disk (spill number 1)
+26/12/25 09:14:31 WARN TaskSetManager: Stage 1 contains a task of very large size (1845 KiB). The maximum recommended task size is 1000 KiB.
+26/12/25 09:14:47 INFO ExternalSorter: Spilling map output to disk (spill number 2)
+26/12/25 09:14:52 INFO DAGScheduler: Job 1 finished: count at jobs.py:78, took 48.913 s
+26/12/25 09:14:52 INFO SparkContext: Successfully stopped SparkContext
