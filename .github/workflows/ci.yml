@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tests:
+    name: Tests Python (unitaires + intégration)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Installer les dépendances
+        run: |
+          pip install -e "backend[dev]"
+          pip install -e "workflows[dev]"
+      - name: Tests unitaires
+        run: |
+          python -m pytest backend/tests workflows/tests -m "not integration" -q
+      - name: Tests d'intégration (chaîne complète)
+        run: |
+          python -m pytest backend/tests -m integration -q
+      - name: Aucun marqueur de rédaction dans le dépôt
+        run: |
+          # Le motif est reconstruit par concaténation pour que ce
+          # fichier ne contienne pas lui-même le marqueur cherché.
+          MARKER='<re''dacted>'
+          if grep -rn "$MARKER" --exclude-dir=.git . ; then
+            echo "Marqueur de rédaction trouvé dans le dépôt : interdit." ; exit 1
+          fi
+
+  compose:
+    name: Validation Docker Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose config
+        run: docker compose config --quiet && docker compose --profile wiki config --quiet
