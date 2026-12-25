@@ -1,0 +1,5 @@
+{"Event": "SparkListenerLogStart", "Spark Version": "3.5.0"}
+{"Event": "SparkListenerApplicationStart", "App Name": "spark-analysis-nominal", "App ID": "local-1766740200001", "Timestamp": 1766740201000, "User": "jovyan"}
+{"Event": "SparkListenerJobStart", "Job ID": 0, "Submission Time": 1766740205000}
+{"Event": "SparkListenerJobEnd", "Job ID": 0, "Completion Time": 1766740206000, "Job Result": {"Result": "JobSucceeded"}}
+{"Event": "SparkListenerApplicationEnd", "Timestamp": 1766740207000}

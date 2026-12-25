@@ -1,0 +1,5 @@
+26/12/25 09:10:01 INFO SparkContext: Running Spark version 3.5.0
+26/12/25 09:10:03 INFO SparkContext: Submitted application: spark-analysis-nominal
+26/12/25 09:10:05 INFO DAGScheduler: Got job 0 (collect at jobs.py:31) with 20 output partitions
+26/12/25 09:10:06 INFO DAGScheduler: Job 0 finished: collect at jobs.py:31, took 1.842 s
+26/12/25 09:10:06 INFO SparkContext: Successfully stopped SparkContext

@@ -1,0 +1,112 @@
+# spark-analysis-for-ai — pile complète de la v0.1.0.
+#
+#   docker compose up -d            → génération + history + backend + rapports
+#   docker compose --profile wiki up -d   → + le wiki des rapports (Wiki.js)
+#
+# Services et ports (tous liés à 127.0.0.1) :
+#   jupyter-spark  JupyterLab http://localhost:8888, Spark UI http://localhost:4040
+#   spark-history  Spark History Server http://localhost:18080 (+ API REST /api/v1)
+#   backend        API d'analyse http://localhost:8000 (docs : /docs)
+#   rapports       rapports journaliers en lecture http://localhost:8081
+#   wiki (profil)  Wiki.js http://localhost:8082 — stockage local pointé sur reports/
+#
+# La clé Mistral se met dans le fichier .env local (voir .env.example),
+# jamais dans ce fichier ni dans le dépôt.
+
+services:
+  # Génération : Jupyter + PySpark. Les notebooks et les scripts de
+  # scénarios y lancent de vrais jobs Spark ; les event logs partent
+  # dans le volume partagé generation/data/spark-events.
+  jupyter-spark:
+    image: jupyter/pyspark-notebook:spark-3.5.0
+    environment:
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:-jeton-jupyter-fictif}
+      SPARK_LOG_DIR: /home/jovyan/work/spark-analysis/data/logs
+      SPARK_EVENT_LOG_DIR: /home/jovyan/work/spark-analysis/data/spark-events
+    volumes:
+      - ./generation:/home/jovyan/work/spark-analysis
+      - ./generation/conf/spark-defaults.conf:/usr/local/spark/conf/spark-defaults.conf:ro
+    ports:
+      - "127.0.0.1:${JUPYTER_PORT:-8888}:8888"
+      - "127.0.0.1:${SPARK_UI_PORT:-4040}:4040"
+    restart: "no"
+
+  # Conservation : rejoue les event logs (interface + API REST).
+  # C'est via son API que le backend récupère les logs à analyser.
+  spark-history:
+    image: jupyter/pyspark-notebook:spark-3.5.0
+    command: ["/usr/local/spark/bin/spark-class", "org.apache.spark.deploy.history.HistoryServer"]
+    volumes:
+      - ./generation:/home/jovyan/work/spark-analysis:ro
+      - ./generation/conf/spark-defaults.conf:/usr/local/spark/conf/spark-defaults.conf:ro
+    ports:
+      - "127.0.0.1:${SPARK_HISTORY_PORT:-18080}:18080"
+    restart: "no"
+
+  # Analyse : petit backend, aucun frontend. Récupère les logs via
+  # l'API du History Server, déclenche le workflow Mistral, stocke les
+  # fiches et génère le rapport journalier dans reports/.
+  backend:
+    build: ./backend
+    environment:
+      HISTORY_API_URL: http://spark-history:18080
+      HISTORY_BASE_URL: ${HISTORY_BASE_URL:-http://localhost:18080}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      REPORTS_DIR: /data/reports
+      DB_PATH: /data/spark-analysis.db
+    volumes:
+      - ./reports:/data/reports
+      - backend-data:/data
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      - spark-history
+    restart: unless-stopped
+
+  # Lecture des rapports : sert en statique les fichiers générés par
+  # le backend dans reports/ (index.html + un .html et un .md par jour).
+  rapports:
+    image: nginx:alpine
+    volumes:
+      - ./reports:/usr/share/nginx/html:ro
+    ports:
+      - "127.0.0.1:${RAPPORTS_PORT:-8081}:80"
+    restart: unless-stopped
+
+  # Wiki des rapports (optionnel, profil "wiki") : Wiki.js + PostgreSQL.
+  # Après le premier démarrage, créer le compte admin puis activer le
+  # module de stockage « Local » en le pointant sur /data/pages : les
+  # rapports Markdown écrits par le backend dans reports/ y apparaissent
+  # comme des pages, une par jour, versionnées par leur nom de fichier.
+  wiki-db:
+    image: postgres:16-alpine
+    profiles: ["wiki"]
+    environment:
+      POSTGRES_DB: wiki
+      POSTGRES_USER: wiki
+      POSTGRES_PASSWORD: ${WIKI_DB_PASSWORD:-wiki-mot-de-passe-fictif}
+    volumes:
+      - wiki-db-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  wiki:
+    image: ghcr.io/requarks/wiki:2
+    profiles: ["wiki"]
+    environment:
+      DB_TYPE: postgres
+      DB_HOST: wiki-db
+      DB_PORT: 5432
+      DB_NAME: wiki
+      DB_USER: wiki
+      DB_PASS: ${WIKI_DB_PASSWORD:-wiki-mot-de-passe-fictif}
+    volumes:
+      - ./reports:/data/pages
+    ports:
+      - "127.0.0.1:${WIKI_PORT:-8082}:3000"
+    depends_on:
+      - wiki-db
+    restart: unless-stopped
+
+volumes:
+  backend-data:
+  wiki-db-data:

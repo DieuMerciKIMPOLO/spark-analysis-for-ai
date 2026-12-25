@@ -1,0 +1,15 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+data/*.db
+backend/data/
+generation/data/logs/*.log
+generation/data/logs/labels.json
+generation/data/spark-events/*
+!generation/data/spark-events/.gitkeep
+reports/*.md
+reports/*.html
+!reports/.gitkeep
+*.muse-github-snapshot-sync.json

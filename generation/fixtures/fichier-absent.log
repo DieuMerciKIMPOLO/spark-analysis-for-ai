@@ -1,0 +1,8 @@
+26/12/25 09:13:01 INFO SparkContext: Running Spark version 3.5.0
+26/12/25 09:13:03 INFO SparkContext: Submitted application: spark-analysis-fichier-absent
+26/12/25 09:13:04 INFO DAGScheduler: Got job 0 (count at jobs.py:62) with 1 output partition
+26/12/25 09:13:04 ERROR DAGScheduler: Job 0 failed: count at jobs.py:62, took 0.412 s
+org.apache.spark.sql.AnalysisException: Path does not exist: file:/home/jovyan/work/spark-analysis/data/input/introuvable.parquet
+	at org.apache.spark.sql.execution.datasources.InsertIntoHadoopFsRelationCommand.run(InsertIntoHadoopFsRelationCommand.scala:210)
+	at org.apache.spark.sql.execution.QueryExecution.withNewExecutionId(QueryExecution.scala:108)
+26/12/25 09:13:05 INFO SparkContext: Successfully stopped SparkContext
