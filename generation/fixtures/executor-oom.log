@@ -1,10 +1,8 @@
 26/12/25 09:12:01 INFO SparkContext: Running Spark version 3.5.0
-26/12/25 09:12:02 INFO ResourceUtils: No custom resources configured for spark.driver.
 26/12/25 09:12:03 INFO SparkContext: Submitted application: spark-analysis-executor-oom
-26/12/25 09:12:21 WARN TaskSetManager: Lost task 3.0 in stage 2.0 (TID 41) (host.containers.internal executor driver): java.lang.OutOfMemoryError: Java heap space
-	at java.base/java.util.Arrays.copyOf(Arrays.java:3537)
-	at org.apache.spark.sql.catalyst.expressions.UnsafeRow.copy(UnsafeRow.java:123)
-26/12/25 09:12:21 ERROR YarnSchedulerBackend$YarnSchedulerEndpoint: Container killed by YARN for exceeding memory limits. Executor exit code: 143
-26/12/25 09:12:22 ERROR TaskSetManager: Task 3 in stage 2.0 failed 4 times; aborting job
-org.apache.spark.SparkException: Job aborted due to stage failure: java.lang.OutOfMemoryError: Java heap space
-26/12/25 09:12:23 INFO SparkContext: Successfully stopped SparkContext
+26/12/25 09:12:09 INFO DAGScheduler: Got job 2 (collect at jobs.py:82) with 4 output partitions
+26/12/25 09:12:10 ERROR DAGScheduler: Job 2 failed: collect at jobs.py:82, took 1.037 s
+org.apache.spark.SparkException: Job aborted due to stage failure: Total size of serialized results of 1 tasks (1093.9 KiB) is bigger than spark.driver.maxResultSize (1024.0 KiB)
+	at org.apache.spark.scheduler.DAGScheduler.failJobAndIndependentStages(DAGScheduler.scala:2844)
+	at org.apache.spark.scheduler.DAGScheduler.abortStage(DAGScheduler.scala:2779)
+26/12/25 09:12:10 INFO SparkContext: Successfully stopped SparkContext

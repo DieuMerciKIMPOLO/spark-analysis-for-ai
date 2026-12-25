@@ -18,11 +18,13 @@ configuration de journalisation :
 
 Le code de sortie vaut 0 si l'issue réelle correspond à l'issue attendue
 (un échec de job est donc un **succès** pour les scénarios d'erreur),
-1 sinon. Exception : si le dépassement mémoire tue le processus JVM
-avant le bilan (cas réel possible du scénario `executor-oom`), le code
-de sortie est celui de la JVM — les logs et les event logs restent
-exploitables, et `labels.json` peut être régénéré en relançant un autre
-scénario ou avec `--labels-only`.
+1 sinon.
+
+Chaque scénario peut déclarer une configuration Spark propre
+(`spark_conf` dans `SCENARIOS`, appliquée telle quelle à la session) :
+`executor-oom` plafonne ainsi `spark.driver.maxResultSize` pour échouer
+dans Spark de façon déterministe (`JobFailed` dans l'event log), sans
+dépendre de la RAM de la machine ni risquer de tuer la JVM.
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ def _update_labels(log_dir: Path, scenario_id: str, status: str, duration_s: flo
             labels = {}
     entry = dict(SCENARIOS[scenario_id])
     entry.pop("driver_memory", None)
+    entry.pop("spark_conf", None)
     entry.update({"last_run_status": status, "last_run_duration_s": round(duration_s, 1)})
     labels[scenario_id] = entry
     labels_path.write_text(json.dumps(labels, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -65,6 +68,7 @@ def _write_all_labels(log_dir: Path) -> None:
     for scenario_id, meta in SCENARIOS.items():
         entry = dict(meta)
         entry.pop("driver_memory", None)
+        entry.pop("spark_conf", None)
         labels[scenario_id] = entry
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / "labels.json").write_text(json.dumps(labels, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -79,7 +83,7 @@ def run_scenario(scenario_id: str, log_dir: Path, event_dir: Path) -> bool:
     event_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"{scenario_id}.log"
     extra_options = f"-Dlog4j2.configurationFile={LOG4J_CONF} -Dscenario.log.path={log_file}"
-    spark = (
+    builder = (
         SparkSession.builder.appName(f"spark-analysis-{scenario_id}")
         .master("local[*]")
         .config("spark.driver.memory", meta["driver_memory"])
@@ -88,8 +92,10 @@ def run_scenario(scenario_id: str, log_dir: Path, event_dir: Path) -> bool:
         .config("spark.eventLog.enabled", "true")
         .config("spark.eventLog.dir", f"file://{event_dir}")
         .config("spark.sql.shuffle.partitions", "4")
-        .getOrCreate()
     )
+    for conf_key, conf_value in meta.get("spark_conf", {}).items():
+        builder = builder.config(conf_key, conf_value)
+    spark = builder.getOrCreate()
     started = time.monotonic()
     status = "success"
     try:

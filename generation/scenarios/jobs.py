@@ -21,11 +21,12 @@ SCENARIOS: dict[str, dict] = {
         "driver_memory": "1g",
     },
     "executor-oom": {
-        "description": "Dépassement mémoire — collecte d'un volume très supérieur à la mémoire du driver",
+        "description": "Dépassement mémoire — collecte d'un résultat très supérieur au plafond spark.driver.maxResultSize du driver",
         "expected_outcome": "error",
         "expected_category": "spark_executor_oom",
         "expected_level": "error",
         "driver_memory": "512m",
+        "spark_conf": {"spark.driver.maxResultSize": "1m"},
     },
     "fichier-absent": {
         "description": "Fichier d'entrée absent — lecture d'un chemin Parquet inexistant",
@@ -56,16 +57,28 @@ def job_nominal(spark) -> str:
 
 
 def job_executor_oom(spark) -> str:
-    """Provoque un vrai dépassement mémoire côté driver/executor.
+    """Provoque un échec mémoire du driver, inscrit dans l'event log.
 
-    Le jeu généré (~2 Go de chaînes) est trié puis collecté alors que la
-    mémoire du driver est volontairement limitée à 512 Mo (voir
-    `SCENARIOS`) : Spark échoue avec `OutOfMemoryError` et perd
-    l'executor.
+    Le scénario plafonne `spark.driver.maxResultSize` à 1 Mio (voir
+    `SCENARIOS`) puis collecte un résultat très supérieur (~200 Mio de
+    chaînes triées). Dès que la taille sérialisée des résultats reçus
+    par le driver dépasse le plafond, Spark avorte le job avec une
+    `SparkException` (« Total size of serialized results ... is bigger
+    than spark.driver.maxResultSize »), inscrite dans l'event log en
+    `SparkListenerJobEnd` → `JobFailed` (et en `Failure Reason` du
+    stage).
+
+    Mécanisme déterministe : le contrôle porte sur la taille mesurée
+    par Spark à la réception des résultats, pas sur la RAM de la
+    machine. L'ancien mécanisme (collecte de ~2 Go vers un driver à
+    512 Mo) pouvait être absorbé par l'hôte et ne laisser aucune trace
+    d'échec dans l'event log — constaté en conditions réelles : 3 jobs
+    `JobSucceeded`, application terminée proprement, donc classée
+    « ok » à juste titre par l'analyse.
     """
     from pyspark.sql import functions as F
 
-    frame = spark.range(0, 2_000_000).withColumn("charge", F.repeat(F.lit("x"), 1_000))
+    frame = spark.range(0, 200_000).withColumn("charge", F.repeat(F.lit("x"), 1_000))
     collected = frame.orderBy(F.rand(42)).collect()
     return f"collecte terminée (inattendu) : {len(collected)} lignes"
 
