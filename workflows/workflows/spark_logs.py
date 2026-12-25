@@ -27,6 +27,28 @@ CHAT_URL = "https://api.mistral.ai/v1/chat/completions"
 DEFAULT_MODEL = "mistral-small-latest"
 
 
+def worker_api_key() -> str:
+    """Clé API Mistral lue dans l'environnement du worker.
+
+    Sur le déploiement géré, le nom `MISTRAL_API_KEY` est réservé par
+    la plateforme Mistral et ne peut pas recevoir le secret du
+    déploiement : le secret y est exposé sous `SPARK_MISTRAL_API_KEY`,
+    lu en priorité. `MISTRAL_API_KEY` reste accepté en repli (worker
+    auto-hébergé / local). Aucun repli local sur la valeur : si aucun
+    des deux noms n'est défini, l'erreur est explicite.
+    """
+    key = os.environ.get("SPARK_MISTRAL_API_KEY", "").strip() or os.environ.get(
+        "MISTRAL_API_KEY", ""
+    ).strip()
+    if not key:
+        raise RuntimeError(
+            "Clé Mistral absente dans l'environnement du worker : "
+            "ni SPARK_MISTRAL_API_KEY ni MISTRAL_API_KEY ne sont définies "
+            "(classification impossible, aucun repli local)."
+        )
+    return key
+
+
 class LogInput(BaseModel):
     app_id: str
     name: str
@@ -61,12 +83,7 @@ async def classify_log(log: LogInput) -> Fiche:
     déterministes à ce niveau.
     """
     import httpx
-    api_key = os.environ.get("MISTRAL_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError(
-            "MISTRAL_API_KEY absente dans l'environnement du worker : "
-            "classification impossible (aucun repli local)."
-        )
+    api_key = worker_api_key()
     model = os.environ.get("MISTRAL_MODEL", DEFAULT_MODEL)
     async with httpx.AsyncClient(timeout=120) as client:
         response = await client.post(

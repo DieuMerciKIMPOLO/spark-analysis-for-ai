@@ -19,8 +19,9 @@ Sortie (`AnalysisOutput`) : une liste de fiches, une par log :
 La logique prompt + parsing vit dans `workflows/classification.py`
 (fonctions pures, testées unitairement dans `tests/`). L'activité
 `classify_log` appelle le chat Mistral (`MISTRAL_MODEL`, par défaut
-`mistral-small-latest`) avec la clé `MISTRAL_API_KEY` de l'environnement
-du worker. **Aucun repli local** : clé absente, modèle injoignable ou
+`mistral-small-latest`) avec la clé lue dans l'environnement du
+worker : `SPARK_MISTRAL_API_KEY` en priorité, `MISTRAL_API_KEY` en
+repli. **Aucun repli local** : clé absente, modèle injoignable ou
 réponse hors contrat = l'exécution échoue explicitement.
 
 Le workflow est volontairement minimal : aucune approbation, aucun
@@ -47,9 +48,11 @@ MISTRAL_API_KEY=<votre clé> python3 scripts/deploy_managed.py
 Crée un déploiement nommé **`spark-analysis-worker`** (séparé de tout
 autre projet) par l'API d'archives : création de l'archive, téléversement
 du `.tar.gz`, création du déploiement avec le `Dockerfile` du dossier.
-Le worker a besoin de `MISTRAL_API_KEY` dans son environnement pour
-appeler le modèle depuis ses activités : la renseigner dans la
-configuration du déploiement avant de lancer des exécutions.
+Le worker a besoin d'une clé API dans son environnement pour appeler
+le modèle depuis ses activités. Sur le déploiement géré, le nom
+`MISTRAL_API_KEY` est **réservé par la plateforme** : le secret doit
+y être exposé sous le nom **`SPARK_MISTRAL_API_KEY`** dans la
+configuration du déploiement, avant de lancer des exécutions.
 
 ## Exécuter une analyse à la main
 

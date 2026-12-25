@@ -1,4 +1,4 @@
-"""Crée un déploiement géré (managed deployment) du worker spark-log-analysis.
+"""Crée ou met à jour le déploiement géré du worker spark-log-analysis.
 
 Méthode officielle sans pousser de code chez un hébergeur git :
 
@@ -9,7 +9,11 @@ Méthode officielle sans pousser de code chez un hébergeur git :
 3. l'archive est téléversée sur l'URL signée (PUT, avec les en-têtes
    retournés) ;
 4. `POST /v1/workflows/deployments` crée le déploiement avec
-   `spec.archive_id` et `spec.dockerfile_path=Dockerfile`.
+   `spec.archive_id` et `spec.dockerfile_path=Dockerfile`. Si le
+   déploiement existe déjà (HTTP 409), repli sur
+   `PATCH /v1/workflows/deployments/{name}` avec la nouvelle archive,
+   en réincluant les références de secrets actuelles pour les
+   préserver (redéploiement d'une nouvelle version du code).
 
 Usage :
 
@@ -17,10 +21,13 @@ Usage :
 
 Le déploiement créé s'appelle `spark-analysis-worker` — il est séparé
 du déploiement `agentique-lab-incident-analysis` d'agentique-lab,
-qui n'est pas touché. Le worker a besoin de la variable
-`MISTRAL_API_KEY` pour appeler le modèle de classification depuis ses
-activités : la renseigner dans la configuration du déploiement
-(console Mistral ou API) avant de démarrer des exécutions.
+qui n'est pas touché. Le worker a besoin d'une clé API pour appeler le
+modèle de classification depuis ses activités. Sur le déploiement
+géré, le nom `MISTRAL_API_KEY` est réservé par la plateforme : le
+secret doit y être exposé sous le nom `SPARK_MISTRAL_API_KEY`
+(configuration du déploiement, console Mistral ou API) avant de
+démarrer des exécutions. Le code lit `SPARK_MISTRAL_API_KEY` en
+priorité et `MISTRAL_API_KEY` en repli (auto-hébergé / local).
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import io
 import json
 import os
 import tarfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -51,6 +59,31 @@ def call(method: str, path: str, payload: dict | None = None) -> dict:
     )
     with urllib.request.urlopen(request, timeout=120) as response:
         return json.loads(response.read().decode("utf-8"))
+
+
+def redeploy(archive_id: str) -> dict:
+    """Met à jour le déploiement existant avec une nouvelle archive.
+
+    Le PATCH réinclut les références de secrets lues dans la spec
+    actuelle, pour les préserver quelle que soit sa sémantique.
+    """
+    current = call("GET", f"/workflows/deployments/{DEPLOYMENT_NAME}")
+    spec = (current.get("managed") or {}).get("spec") or {}
+    secrets = [
+        {"env_var_name": s["env_var_name"], "reference": s["reference"]}
+        for s in (spec.get("secrets") or [])
+    ]
+    return call(
+        "PATCH",
+        f"/workflows/deployments/{DEPLOYMENT_NAME}",
+        {
+            "spec": {
+                "archive_id": archive_id,
+                "dockerfile_path": spec.get("dockerfile_path") or "Dockerfile",
+                "secrets": secrets,
+            }
+        },
+    )
 
 
 def build_archive() -> bytes:
@@ -86,12 +119,18 @@ def main() -> int:
     )
     with urllib.request.urlopen(request, timeout=300) as response:
         print(f"Archive téléversée ({len(payload)} octets, HTTP {response.status}).")
-    deployment = call(
-        "POST",
-        "/workflows/deployments",
-        {"name": DEPLOYMENT_NAME, "spec": {"archive_id": archive_id, "dockerfile_path": "Dockerfile"}},
-    )
-    print("Déploiement créé :", json.dumps(deployment)[:500])
+    try:
+        deployment = call(
+            "POST",
+            "/workflows/deployments",
+            {"name": DEPLOYMENT_NAME, "spec": {"archive_id": archive_id, "dockerfile_path": "Dockerfile"}},
+        )
+        print("Déploiement créé :", json.dumps(deployment)[:500])
+    except urllib.error.HTTPError as exc:
+        if exc.code != 409:
+            raise
+        redeploy(archive_id)
+        print(f"Déploiement existant mis à jour (PATCH, archive {archive_id}).")
     return 0
 
 
