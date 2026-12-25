@@ -1,0 +1,3 @@
+{"Event": "SparkListenerLogStart", "Spark Version": "3.5.0"}
+{"Event": "SparkListenerApplicationStart", "App Name": "spark-analysis-fichier-absent", "App ID": "local-1766740800006", "Timestamp": 1766740801000, "User": "jovyan"}
+{"Event": "SparkListenerApplicationEnd", "Timestamp": 1766740802000}
