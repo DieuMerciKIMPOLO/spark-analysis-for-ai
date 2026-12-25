@@ -31,9 +31,11 @@ import threading
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
+from datetime import date as date_type
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "workflows"))
@@ -43,6 +45,7 @@ from workflows.classification import build_messages, parse_classification  # noq
 from app.config import Settings  # noqa: E402
 from app.history_client import HistoryClient  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.confluence_client import ConfluenceClient  # noqa: E402
 from app.workflow_client import MistralWorkflowClient  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -348,6 +351,196 @@ def test_chaine_history_injoignable_erreur_explicite(servers, tmp_path):
         response = client.post("/api/analyze")
     assert response.status_code == 502
     assert "History" in response.json()["detail"]
+
+
+class FakeConfluenceHandler(_QuietHandler):
+    """Faux Confluence : rejoue l'API REST des contenus (recherche par
+    titre et espace, création, mise à jour avec version incrémentée)
+    avec un état en mémoire propre à la classe.
+    """
+
+    pages: dict[int, dict] = {}
+    requetes: int = 0
+    _next_id = 1000
+
+    def _page_json(self, page: dict) -> dict:
+        return {
+            "id": str(page["id"]),
+            "type": "page",
+            "title": page["title"],
+            "version": {"number": page["version"]},
+            "body": {"storage": {"value": page["content"], "representation": "storage"}},
+            "_links": {"webui": f"/spaces/{page['space']}/pages/{page['id']}", "base": ""},
+        }
+
+    def do_GET(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path == "/rest/api/content":
+            type(self).requetes += 1
+            params = parse_qs(parsed.query)
+            title = (params.get("title") or [""])[0]
+            space = (params.get("spaceKey") or [""])[0]
+            results = [
+                self._page_json(page)
+                for page in type(self).pages.values()
+                if page["title"] == title and page["space"] == space
+            ]
+            self._send_json({"results": results, "size": len(results)})
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path == "/rest/api/content":
+            type(self).requetes += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            type(self)._next_id += 1
+            page = {
+                "id": type(self)._next_id,
+                "title": body["title"],
+                "space": body["space"]["key"],
+                "content": body["body"]["storage"]["value"],
+                "version": 1,
+                "ancestors": body.get("ancestors", []),
+            }
+            type(self).pages[page["id"]] = page
+            self._send_json(self._page_json(page))
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_PUT(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        prefix = "/rest/api/content/"
+        if parsed.path.startswith(prefix):
+            type(self).requetes += 1
+            page_id = int(parsed.path[len(prefix):])
+            page = type(self).pages.get(page_id)
+            if page is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            # L'API réelle exige le numéro de version suivant.
+            assert body["version"]["number"] == page["version"] + 1
+            page["content"] = body["body"]["storage"]["value"]
+            page["title"] = body["title"]
+            page["version"] += 1
+            self._send_json(self._page_json(page))
+            return
+        self.send_response(404)
+        self.end_headers()
+
+
+def _confluence_handler(pages: list[dict] | None = None):
+    """Fabrique une variante du faux Confluence avec un état initial."""
+    etat = {page["id"]: dict(page) for page in (pages or [])}
+    return type("FakeConfluenceEtat", (FakeConfluenceHandler,), {"pages": etat, "requetes": 0, "_next_id": 1000})
+
+
+def _chain_client(tmp_path, history_url, mistral_url, confluence):
+    settings = Settings(
+        history_api_url=history_url,
+        history_base_url="http://localhost:18080",
+        reports_dir=tmp_path / "reports",
+        db_path=tmp_path / "chain.db",
+    )
+    history = HistoryClient(history_url, "http://localhost:18080")
+    workflow = MistralWorkflowClient(mistral_url + "/v1", "cle-de-test-integration", poll_interval_s=0.05)
+    app = create_app(settings=settings, history=history, workflow=workflow, confluence=confluence)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _titre_rapport() -> str:
+    return f"Rapport d'analyse Spark — {date_type.today().isoformat()}"
+
+
+def test_chaine_publication_confluence_creation(servers, tmp_path):
+    """Page du jour absente de Confluence → elle est créée après l'analyse."""
+    history_url, mistral_url = servers
+    handler = _confluence_handler()
+    confluence_server, confluence_url = _serve(handler)
+    try:
+        confluence = ConfluenceClient(confluence_url, "backend-spark", "jeton-de-test", "SPARK")
+        with _chain_client(tmp_path, history_url, mistral_url, confluence) as client:
+            response = client.post("/api/analyze")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["analyzed"] == 2
+        assert body["confluence"]["status"] == "published"
+        assert body["confluence"]["title"] == _titre_rapport()
+        pages = list(handler.pages.values())
+        assert len(pages) == 1
+        page = pages[0]
+        assert page["title"] == _titre_rapport()
+        assert page["space"] == "SPARK"
+        assert page["version"] == 1
+        # Le contenu publié est le rapport converti en XHTML de stockage.
+        assert "OutOfMemoryError" in page["content"]
+        assert "<h1>" in page["content"]
+        # Le fichier rapport existe aussi : Confluence est un canal de plus.
+        report_date = date_type.today().isoformat()
+        assert (tmp_path / "reports" / f"{report_date}.md").is_file()
+    finally:
+        confluence_server.shutdown()
+
+
+def test_chaine_publication_confluence_mise_a_jour(servers, tmp_path):
+    """Page du jour déjà présente → mise à jour avec version incrémentée."""
+    history_url, mistral_url = servers
+    handler = _confluence_handler(
+        [{"id": 42, "title": _titre_rapport(), "space": "SPARK", "content": "ancien contenu", "version": 3, "ancestors": []}]
+    )
+    confluence_server, confluence_url = _serve(handler)
+    try:
+        confluence = ConfluenceClient(confluence_url, "backend-spark", "jeton-de-test", "SPARK")
+        with _chain_client(tmp_path, history_url, mistral_url, confluence) as client:
+            response = client.post("/api/analyze")
+        assert response.status_code == 200
+        assert response.json()["confluence"]["status"] == "updated"
+        page = handler.pages[42]
+        assert page["version"] == 4
+        assert "OutOfMemoryError" in page["content"]
+        assert "ancien contenu" not in page["content"]
+    finally:
+        confluence_server.shutdown()
+
+
+def test_chaine_confluence_injoignable_analyse_reussie(servers, tmp_path):
+    """Confluence configuré mais injoignable : l'analyse réussit quand
+    même, avec un statut Confluence explicite en erreur."""
+    history_url, mistral_url = servers
+    confluence = ConfluenceClient("http://127.0.0.1:1", "backend-spark", "jeton-de-test", "SPARK", timeout_s=1.0)
+    with _chain_client(tmp_path, history_url, mistral_url, confluence) as client:
+        response = client.post("/api/analyze")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["analyzed"] == 2
+    assert body["confluence"]["status"] == "error"
+    assert "injoignable" in body["confluence"]["detail"]
+    assert len(body["fiches"]) == 2
+
+
+def test_chaine_sans_identifiants_confluence_statut_skipped(servers, tmp_path):
+    """Sans identifiants : statut skipped explicite et aucun appel REST."""
+    history_url, mistral_url = servers
+    handler = _confluence_handler()
+    confluence_server, confluence_url = _serve(handler)
+    try:
+        confluence = ConfluenceClient(confluence_url, "", "", "")
+        with _chain_client(tmp_path, history_url, mistral_url, confluence) as client:
+            response = client.post("/api/analyze")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["confluence"]["status"] == "skipped"
+        assert "CONFLUENCE" in body["confluence"]["detail"]
+        assert handler.requetes == 0
+        assert handler.pages == {}
+    finally:
+        confluence_server.shutdown()
 
 
 def test_chaine_workflow_en_echec_erreur_explicite(servers, tmp_path):

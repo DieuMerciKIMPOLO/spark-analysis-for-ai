@@ -45,3 +45,43 @@ def test_aucune_cle_si_aucun_nom_defini():
     settings = load_settings()
     assert settings.mistral_api_key == ""
     assert not settings.workflow_configured
+
+
+@pytest.fixture(autouse=True)
+def _sans_config_confluence(monkeypatch):
+    for nom in ("CONFLUENCE_BASE_URL", "CONFLUENCE_USER", "CONFLUENCE_API_TOKEN", "CONFLUENCE_SPACE_KEY", "CONFLUENCE_PARENT_TITLE", "CONFLUENCE_TIMEOUT_S"):
+        monkeypatch.delenv(nom, raising=False)
+
+
+def test_confluence_valeurs_par_defaut():
+    settings = load_settings()
+    assert settings.confluence_base_url == "http://confluence:8090"
+    assert settings.confluence_user == ""
+    assert settings.confluence_api_token == ""
+    assert settings.confluence_space_key == ""
+    assert settings.confluence_parent_title == ""
+    assert not settings.confluence_configured
+
+
+def test_confluence_lu_depuis_environnement(monkeypatch):
+    monkeypatch.setenv("CONFLUENCE_BASE_URL", "http://confluence.exemple.test:8090/")
+    monkeypatch.setenv("CONFLUENCE_USER", "backend-spark")
+    monkeypatch.setenv("CONFLUENCE_API_TOKEN", "jeton-fictif")
+    monkeypatch.setenv("CONFLUENCE_SPACE_KEY", "SPARK")
+    monkeypatch.setenv("CONFLUENCE_PARENT_TITLE", "Rapports Spark")
+    monkeypatch.setenv("CONFLUENCE_TIMEOUT_S", "9")
+    settings = load_settings()
+    assert settings.confluence_base_url == "http://confluence.exemple.test:8090"  # slash final retiré
+    assert settings.confluence_user == "backend-spark"
+    assert settings.confluence_api_token == "jeton-fictif"
+    assert settings.confluence_space_key == "SPARK"
+    assert settings.confluence_parent_title == "Rapports Spark"
+    assert settings.confluence_timeout_s == 9
+    assert settings.confluence_configured
+
+
+def test_confluence_incomplet_non_configure(monkeypatch):
+    # Utilisateur et jeton sans espace : la publication reste désactivée.
+    monkeypatch.setenv("CONFLUENCE_USER", "backend-spark")
+    monkeypatch.setenv("CONFLUENCE_API_TOKEN", "jeton-fictif")
+    assert not load_settings().confluence_configured

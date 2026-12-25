@@ -84,6 +84,9 @@ def test_analyze_puis_consultation(client):
     assert body["analyzed"] == 2
     # L'application encore en cours est ignorée, pas analysée.
     assert body["skipped"] == ["local-1766740500003"]
+    # Sans identifiants Confluence, la publication est ignorée — explicitement.
+    assert body["confluence"]["status"] == "skipped"
+    assert "CONFLUENCE" in body["confluence"]["detail"]
     # Le workflow a reçu les extraits d'event logs, avec les liens History.
     assert len(workflow.received) == 2
     assert "OutOfMemoryError" in workflow.received[1]["log_text"]
@@ -109,6 +112,21 @@ def test_analyze_puis_consultation(client):
     assert (tmp_path / "reports" / f"{report_date}.md").is_file()
     assert (tmp_path / "reports" / f"{report_date}.html").is_file()
     assert test_client.get("/api/reports/1999-01-01").status_code == 404
+
+
+def test_reports_racine_sert_index_html(client):
+    """Régression : GET /reports/ doit servir l'index des rapports.
+
+    Sans `html=True` sur le montage StaticFiles, Starlette répondait
+    404 à la racine du dossier alors que les fichiers individuels
+    (/reports/<date>.html, /reports/index.html) étaient bien servis —
+    et la page d'accueil du backend pointe vers /reports/.
+    """
+    test_client, _, _ = client
+    assert test_client.post("/api/analyze").status_code == 200
+    response = test_client.get("/reports/")
+    assert response.status_code == 200
+    assert "Rapports d'analyse Spark" in response.text
 
 
 def test_analyze_sans_workflow_configure_renvoie_503(tmp_path):

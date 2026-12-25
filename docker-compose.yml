@@ -1,14 +1,14 @@
 # spark-analysis-for-ai — pile complète de la v0.1.0.
 #
 #   docker compose up -d            → génération + history + backend + rapports
-#   docker compose --profile wiki up -d   → + le wiki des rapports (Wiki.js)
+#   docker compose --profile confluence up -d   → + Confluence des rapports
 #
 # Services et ports (tous liés à 127.0.0.1) :
 #   jupyter-spark  JupyterLab http://localhost:8888, Spark UI http://localhost:4040
 #   spark-history  Spark History Server http://localhost:18080 (+ API REST /api/v1)
 #   backend        API d'analyse http://localhost:8000 (docs : /docs)
 #   rapports       rapports journaliers en lecture http://localhost:8081
-#   wiki (profil)  Wiki.js http://localhost:8082 — stockage local pointé sur reports/
+#   confluence (profil)  Confluence http://localhost:8090 — pages publiées par le backend via l'API REST
 #
 # La clé Mistral se met dans le fichier .env local (voir .env.example),
 # jamais dans ce fichier ni dans le dépôt.
@@ -53,6 +53,15 @@ services:
       HISTORY_BASE_URL: ${HISTORY_BASE_URL:-http://localhost:18080}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
       SPARK_MISTRAL_API_KEY: ${SPARK_MISTRAL_API_KEY:-}
+      # Publication automatique des rapports dans Confluence (profil
+      # "confluence") via son API REST. Sans identifiants complets,
+      # l'analyse réussit et la publication est ignorée (statut dans
+      # la réponse de /api/analyze).
+      CONFLUENCE_BASE_URL: ${CONFLUENCE_BASE_URL:-http://confluence:8090}
+      CONFLUENCE_USER: ${CONFLUENCE_USER:-}
+      CONFLUENCE_API_TOKEN: ${CONFLUENCE_API_TOKEN:-}
+      CONFLUENCE_SPACE_KEY: ${CONFLUENCE_SPACE_KEY:-}
+      CONFLUENCE_PARENT_TITLE: ${CONFLUENCE_PARENT_TITLE:-}
       REPORTS_DIR: /data/reports
       DB_PATH: /data/spark-analysis.db
     volumes:
@@ -74,40 +83,44 @@ services:
       - "127.0.0.1:${RAPPORTS_PORT:-8081}:80"
     restart: unless-stopped
 
-  # Wiki des rapports (optionnel, profil "wiki") : Wiki.js + PostgreSQL.
-  # Après le premier démarrage, créer le compte admin puis activer le
-  # module de stockage « Local » en le pointant sur /data/pages : les
-  # rapports Markdown écrits par le backend dans reports/ y apparaissent
-  # comme des pages, une par jour, versionnées par leur nom de fichier.
-  wiki-db:
+  # Rapports dans Confluence (optionnel, profil "confluence") :
+  # Confluence Atlassian + PostgreSQL dédié. Le backend y publie
+  # automatiquement la page du jour après chaque analyse, via l'API
+  # REST de Confluence (création ou mise à jour dans l'espace choisi).
+  # Mise en route unique : démarrer ce profil, passer l'assistant
+  # d'installation (clé de licence — évaluation gratuite Atlassian),
+  # créer l'espace et le compte/jeton du backend, renseigner .env,
+  # puis redémarrer le backend. Voir le README.
+  confluence-db:
     image: postgres:16-alpine
-    profiles: ["wiki"]
+    profiles: ["confluence"]
     environment:
-      POSTGRES_DB: wiki
-      POSTGRES_USER: wiki
-      POSTGRES_PASSWORD: ${WIKI_DB_PASSWORD:-wiki-mot-de-passe-fictif}
+      POSTGRES_DB: confluence
+      POSTGRES_USER: confluence
+      POSTGRES_PASSWORD: ${CONFLUENCE_DB_PASSWORD:-confluence-mot-de-passe-fictif}
     volumes:
-      - wiki-db-data:/var/lib/postgresql/data
+      - confluence-db-data:/var/lib/postgresql/data
     restart: unless-stopped
 
-  wiki:
-    image: ghcr.io/requarks/wiki:2
-    profiles: ["wiki"]
+  confluence:
+    image: atlassian/confluence:8.5.4
+    profiles: ["confluence"]
     environment:
-      DB_TYPE: postgres
-      DB_HOST: wiki-db
-      DB_PORT: 5432
-      DB_NAME: wiki
-      DB_USER: wiki
-      DB_PASS: ${WIKI_DB_PASSWORD:-wiki-mot-de-passe-fictif}
+      ATL_DB_TYPE: postgresql
+      ATL_DB_DRIVER: org.postgresql.Driver
+      ATL_JDBC_URL: jdbc:postgresql://confluence-db:5432/confluence
+      ATL_JDBC_USER: confluence
+      ATL_JDBC_PASSWORD: ${CONFLUENCE_DB_PASSWORD:-confluence-mot-de-passe-fictif}
+      ATL_DB_SCHEMA_NAME: public
     volumes:
-      - ./reports:/data/pages
+      - confluence-data:/var/atlassian/application-data/confluence
     ports:
-      - "127.0.0.1:${WIKI_PORT:-8082}:3000"
+      - "127.0.0.1:${CONFLUENCE_PORT:-8090}:8090"
     depends_on:
-      - wiki-db
+      - confluence-db
     restart: unless-stopped
 
 volumes:
   backend-data:
-  wiki-db-data:
+  confluence-data:
+  confluence-db-data:

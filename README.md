@@ -7,7 +7,7 @@ qui les classifie avec le modèle Mistral. Résultat, pour chaque log :
 une **fiche** — lien complet vers le log dans le Spark History,
 classification (**vert** si propre, **erreur** sinon), et en cas
 d'erreur la **cause** et la **solution** proposée. Les fiches alimentent
-un **rapport journalier versionné**, consultable dans un wiki, via un
+un **rapport journalier versionné**, consultable dans Confluence, via un
 service de lecture et via l'API.
 
 Architecture volontairement simple : des systèmes séparés, un petit
@@ -32,7 +32,7 @@ flowchart LR
         B -->|stocke| S[(SQLite<br/>fiches)]
         B -->|rapport du jour| R[[reports/AAAA-MM-JJ.md/.html]]
         R --> V[Conteneur rapports<br/>lecture web]
-        R --> K[Wiki.js — profil wiki<br/>pages journalières]
+        B -->|API REST, si configuré| K[Confluence — profil confluence<br/>pages journalières]
         S --> A[API du backend<br/>/api/logs, /api/reports]
     end
 ```
@@ -44,7 +44,7 @@ flowchart LR
 | `backend` | Récupère les logs via l'API History, déclenche le workflow, stocke les fiches, génère le rapport | 8000 |
 | `workflows/` (chez Mistral) | Workflow `spark-log-analysis` : classification de chaque log par le modèle | — |
 | `rapports` | Sert les rapports journaliers en lecture | 8081 |
-| `wiki` (profil `wiki`) | Wiki.js : les mêmes rapports en pages, une par jour | 8082 |
+| `confluence` (profil `confluence`) | Confluence (Atlassian) : les mêmes rapports en pages, une par jour | 8090 |
 
 ## La fiche résultat
 
@@ -54,8 +54,8 @@ flowchart LR
   "name": "spark-analysis-executor-oom",
   "history_url": "http://localhost:18080/history/local-1766740320002/1",
   "status": "error",
-  "error": "java.lang.OutOfMemoryError: Java heap space",
-  "solution": "Augmenter spark.driver.memory et spark.executor.memory…"
+  "error": "org.apache.spark.SparkException: Job aborted due to stage failure: Total size of serialized results of 1 tasks (1093.9 KiB) is bigger than spark.driver.maxResultSize (1024.0 KiB)",
+  "solution": "Réduire le volume collecté côté driver (agréger ou échantillonner dans Spark, take/limit) ou relever spark.driver.maxResultSize…"
 }
 ```
 
@@ -92,8 +92,8 @@ MISTRAL_API_KEY=<votre clé> python3 workflows/scripts/deploy_managed.py
 
 ```bash
 docker compose up -d
-# optionnel : le wiki des rapports
-docker compose --profile wiki up -d
+# optionnel : Confluence des rapports
+docker compose --profile confluence up -d
 ```
 
 ### 3. Générer des logs
@@ -130,10 +130,54 @@ message explicite — aucune analyse de substitution n'est produite.
   `GET /api/logs/{app_id}`, `GET /api/reports`,
   `GET /api/reports/{AAAA-MM-JJ}` — documentation interactive sur
   http://localhost:8000/docs, OpenAPI sur `/openapi.json`.
-- **Rapports web** : http://localhost:8081 (index + un rapport par jour).
-- **Wiki** (si le profil est démarré) : http://localhost:8082 — activer
-  le stockage « Local » pointé sur le dossier des rapports pour voir
-  les pages journalières.
+- **Rapports web** : http://localhost:8081 (index + un rapport par jour),
+  ou http://localhost:8000/reports/ sur le backend lui-même.
+- **Confluence** (si le profil est démarré et configuré, voir
+  ci-dessous) : http://localhost:8090 — la page du jour, publiée
+  automatiquement par le backend après chaque analyse.
+
+### Publication automatique dans Confluence
+
+Après chaque `POST /api/analyze`, le backend publie la page du jour
+dans **Confluence** (le produit Atlassian, en conteneur dans la pile)
+via son **API REST** : la page « Rapport d'analyse Spark — <date> »
+est créée dans l'espace choisi si elle est absente, mise à jour
+(version incrémentée, comme l'exige l'API) si elle existe. Le contenu
+est le rapport du jour, converti du Markdown vers le format de
+stockage Confluence (XHTML) par une conversion simple et assumée :
+titres, paragraphes, listes à puces, gras, italique, code en ligne et
+liens — tout ce que les rapports contiennent, rien de plus. La
+réponse de l'analyse porte un champ `confluence` explicite :
+`published`, `updated`, `skipped` (identifiants incomplets) ou
+`error` (Confluence injoignable ou en erreur) — **l'analyse réussit
+dans tous les cas**, Confluence n'est jamais un point de blocage.
+
+Mise en route, une seule fois :
+
+1. Démarrer le profil : `docker compose --profile confluence up -d`
+   (le backend n'en dépend pas : la pile par défaut ne le démarre
+   pas). Confluence est lourd : compter quelques minutes au premier
+   démarrage.
+2. Ouvrir http://localhost:8090 et passer l'assistant
+   d'installation : Confluence demande une **clé de licence** — une
+   clé d'évaluation gratuite s'obtient chez Atlassian (compte
+   Atlassian requis). La base PostgreSQL du conteneur
+   `confluence-db` est déjà configurée (variables `ATL_*` du
+   Compose) ; créer ensuite le compte administrateur.
+3. Créer un **espace** pour les rapports (par exemple la clé
+   `SPARK`) et, si souhaité, une page parente pour les ranger.
+4. Créer le compte du backend (ou utiliser un compte existant) et
+   son jeton : jeton d'accès personnel (Profil → *Personal Access
+   Tokens*) ou mot de passe du compte. Le compte doit pouvoir créer
+   et modifier des pages dans l'espace.
+5. Renseigner `.env` : `CONFLUENCE_USER`, `CONFLUENCE_API_TOKEN`,
+   `CONFLUENCE_SPACE_KEY` — et en option `CONFLUENCE_PARENT_TITLE` ;
+   `CONFLUENCE_BASE_URL` a un défaut adapté à la pile
+   (voir `.env.example`).
+6. Redémarrer le backend : `docker compose up -d backend`.
+
+À partir de là, chaque analyse publie ou met à jour la page du jour,
+sans aucune intervention.
 
 ## Consultation en langage naturel (Mistral Vibe) — terrain préparé
 
@@ -152,20 +196,26 @@ relier à l'API déployée.
 ```bash
 pip install -e "backend[dev]" -e "workflows[dev]"
 python -m pytest backend/tests workflows/tests -q                    # tout
-python -m pytest backend/tests workflows/tests -m "not integration"  # unitaires (30)
-python -m pytest backend/tests -m integration                       # intégration (3)
+python -m pytest backend/tests workflows/tests -m "not integration"  # unitaires (56)
+python -m pytest backend/tests -m integration                       # intégration (8)
 ```
 
-- **Tests unitaires (30)** : client History sur fixtures HTTP, extraction
+- **Tests unitaires (56)** : client History sur fixtures HTTP, extraction
   d'extraits d'event logs, prompt et parsing de la classification,
-  génération de rapports, client de workflow, endpoints pris isolément.
-- **Tests d'intégration (3)** : chaîne complète sur HTTP réel local —
+  génération de rapports, client de workflow, client Confluence (transport
+  simulé : création, mise à jour, conversion Markdown → XHTML, erreurs),
+  configuration, endpoints
+  pris isolément.
+- **Tests d'intégration (8)** : chaîne complète sur HTTP réel local —
   faux Spark History Server (fixtures) → backend → fausse API Mistral
   Workflows exécutant la vraie logique de classification (seul le
   transport chat est simulé, étiqueté stub de test) → fiches stockées →
   rapport journalier → endpoints `/api/logs` et `/api/reports` vérifiés
-  de bout en bout, plus les chemins d'erreur explicites (History
-  injoignable → 502, workflow en échec → 502).
+  de bout en bout, publication dans un faux Confluence REST (création
+  puis mise à jour de la page du jour, Confluence injoignable ou sans
+  identifiants →
+  analyse réussie avec statut explicite), plus les chemins d'erreur
+  explicites (History injoignable → 502, workflow en échec → 502).
 
 La CI GitHub Actions exécute les deux niveaux et valide le Compose.
 
@@ -215,18 +265,23 @@ La CI GitHub Actions exécute les deux niveaux et valide le Compose.
 - Spark en `local[*]` dans un conteneur unique : signatures de logs
   réelles, exécution non distribuée ; l'exécution des scénarios dans
   le conteneur est une étape manuelle documentée (image ~1,7 Go), hors CI.
-- Le scénario `executor-oom` peut tuer la JVM avant le bilan du
-  lanceur selon les machines ; les logs et event logs restent
-  exploitables (`--labels-only` régénère les étiquettes).
+- Le scénario `executor-oom` échoue de façon déterministe dans
+  Spark, sans dépendre de la RAM de la machine : il plafonne
+  `spark.driver.maxResultSize` à 1 Mio et collecte un résultat très
+  supérieur, ce qui avorte le job (`JobFailed` inscrit dans l'event
+  log). L'ancien mécanisme (collecte de ~2 Go vers un driver à
+  512 Mo) pouvait être absorbé par l'hôte et ne laisser aucune trace
+  d'échec dans l'event log — constaté en conditions réelles.
 
 ## Arborescence
 
 ```text
 generation/   Jupyter/Spark : scénarios, notebooks, conf, fixtures
 backend/      API FastAPI : history_client, eventlog, workflow_client,
-              store, reports, main — tests unitaires + intégration
+              confluence_client, store, reports, main — tests unitaires
+              et intégration
 workflows/    Workflow Mistral spark-log-analysis : code, worker,
               scripts (déploiement géré, exécution manuelle), tests
 reports/      Rapports journaliers générés (un .md et un .html par jour)
-docker-compose.yml   Pile complète (jupyter, history, backend, rapports, wiki en profil)
+docker-compose.yml   Pile complète (jupyter, history, backend, rapports, confluence en profil)
 ```

@@ -9,7 +9,10 @@ Rôles, et seulement ceux-là :
    dans le workflow, jamais ici ;
 3. stocker les fiches (`store`) et générer le rapport journalier
    (`reports`), consultable via cette API et via les fichiers servis
-   par le conteneur `rapports` / le wiki.
+   par le conteneur `rapports` ;
+4. publier la page du jour dans Confluence (`confluence_client`)
+   quand les identifiants Confluence sont configurés — échec doux et
+   explicite (champ `confluence` de la réponse), jamais bloquant.
 
 Erreurs explicites : History injoignable → 502 ; workflow non
 configuré → 503 ; exécution en échec → 502. Aucun repli local.
@@ -29,6 +32,7 @@ from app.eventlog import extract_excerpt
 from app.history_client import HistoryClient, HistoryError, latest_completed_attempt
 from app.reports import build_html, build_index_html, build_markdown
 from app.store import Store
+from app.confluence_client import ConfluenceClient
 from app.workflow_client import MistralWorkflowClient, WorkflowError, WorkflowNotConfigured
 
 
@@ -36,6 +40,7 @@ def create_app(
     settings: Settings | None = None,
     history: HistoryClient | None = None,
     workflow: MistralWorkflowClient | None = None,
+    confluence: ConfluenceClient | None = None,
 ) -> FastAPI:
     settings = settings or load_settings()
     history = history or HistoryClient(settings.history_api_url, settings.history_base_url)
@@ -44,6 +49,14 @@ def create_app(
         settings.mistral_api_key,
         settings.mistral_workflow_name,
         timeout_s=settings.workflow_timeout_s,
+    )
+    confluence = confluence or ConfluenceClient(
+        settings.confluence_base_url,
+        settings.confluence_user,
+        settings.confluence_api_token,
+        settings.confluence_space_key,
+        parent_title=settings.confluence_parent_title,
+        timeout_s=settings.confluence_timeout_s,
     )
     store = Store(settings.db_path)
     reports_dir = settings.reports_dir
@@ -70,6 +83,7 @@ def create_app(
             "history_base_url": settings.history_base_url,
             "workflow": settings.mistral_workflow_name,
             "workflow_configured": settings.workflow_configured,
+            "confluence_configured": settings.confluence_configured,
         }
 
     @app.post("/api/analyze")
@@ -105,7 +119,12 @@ def create_app(
                 }
             )
         if not logs:
-            return {"analyzed": 0, "skipped": skipped, "fiches": []}
+            return {
+                "analyzed": 0,
+                "skipped": skipped,
+                "fiches": [],
+                "confluence": {"status": "skipped", "detail": "Aucun log analysé : aucun rapport à publier."},
+            }
         try:
             fiches = workflow.analyze(logs)
         except WorkflowNotConfigured as exc:
@@ -116,16 +135,28 @@ def create_app(
         report_date = date_type.today().isoformat()
         store.upsert_fiches(fiches, report_date)
         day_fiches = store.list_fiches(report_date=report_date)
-        _write_report(report_date, day_fiches)
-        return {"analyzed": len(fiches), "skipped": skipped, "report_date": report_date, "fiches": fiches}
+        markdown = _write_report(report_date, day_fiches)
+        # Publication Confluence après l'écriture des fichiers : un
+        # échec de Confluence (absent, éteint, non configuré) ne fait
+        # jamais échouer l'analyse — statut rapporté dans la réponse.
+        confluence_status = confluence.publish_report(report_date, markdown)
+        return {
+            "analyzed": len(fiches),
+            "skipped": skipped,
+            "report_date": report_date,
+            "fiches": fiches,
+            "confluence": confluence_status,
+        }
 
-    def _write_report(report_date: str, fiches: list[dict]) -> None:
+    def _write_report(report_date: str, fiches: list[dict]) -> str:
         ok_count = sum(1 for f in fiches if f["status"] == "ok")
         error_count = len(fiches) - ok_count
         store.save_report(report_date, len(fiches), ok_count, error_count)
-        (reports_dir / f"{report_date}.md").write_text(build_markdown(report_date, fiches), encoding="utf-8")
+        markdown = build_markdown(report_date, fiches)
+        (reports_dir / f"{report_date}.md").write_text(markdown, encoding="utf-8")
         (reports_dir / f"{report_date}.html").write_text(build_html(report_date, fiches), encoding="utf-8")
         (reports_dir / "index.html").write_text(build_index_html(store.list_reports()), encoding="utf-8")
+        return markdown
 
     @app.get("/api/logs")
     def list_logs(
@@ -172,7 +203,9 @@ def create_app(
         )
 
     if reports_dir.is_dir():
-        app.mount("/reports", StaticFiles(directory=str(reports_dir)), name="reports")
+        # html=True : /reports/ sert index.html (l'index des rapports),
+        # en plus des fichiers individuels (/reports/<date>.html, .md).
+        app.mount("/reports", StaticFiles(directory=str(reports_dir), html=True), name="reports")
     return app
 
 

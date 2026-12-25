@@ -1,7 +1,7 @@
 """Génération du rapport journalier à partir des fiches.
 
 Fonctions pures : à partir d'une date et d'une liste de fiches, on
-produit le rapport en Markdown (pour le wiki et l'archive versionnée)
+produit le rapport en Markdown (pour Confluence et l'archive versionnée)
 et en HTML autonome (pour le service de lecture `rapports`).
 
 La fiche est le cœur du rapport : lien complet vers le log dans le
